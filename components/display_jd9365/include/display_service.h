@@ -16,6 +16,7 @@ void display_service_render_state(const ephoto_app_state_t *state);
 void display_service_apply_settings(const ephoto_settings_t *settings);
 void display_service_mark_frame_rendered(void);
 bool display_service_is_busy(void);
+bool display_service_is_ready(void);
 void display_service_release_album_resources(void);
 bool display_service_has_pending_album_thumbnail_work(void);
 bool display_service_has_cache(const char *source_path, ephoto_fit_mode_t fit_mode, uint16_t rotation_deg);

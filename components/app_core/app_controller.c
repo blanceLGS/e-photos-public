@@ -4104,4 +4104,10 @@ void app_controller_snapshot(ephoto_app_state_t *out_state)
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     *out_state = s_state;
     xSemaphoreGive(s_state_mutex);
+
+    // No working panel (not connected, init failed or still stuck): report the
+    // screen as off so the system state matches what the hardware can show.
+    if (!display_service_is_ready()) {
+        out_state->settings.screen_on = false;
+    }
 }

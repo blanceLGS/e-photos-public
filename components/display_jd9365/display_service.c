@@ -4732,7 +4732,10 @@ esp_err_t display_service_init(const board_profile_t *profile)
 
 void display_service_apply_settings(const ephoto_settings_t *settings)
 {
-    if (!s_profile || !settings) {
+    // Display init runs on its own task and may still be in progress (or hang
+    // forever on a missing panel). Touching the panel/backlight before init
+    // finishes is unsafe; init applies the persisted settings itself.
+    if (!s_initialized || !settings) {
         return;
     }
     if (s_rotation_deg != settings->rotation_deg) {
@@ -4765,6 +4768,11 @@ void display_service_set_startup_scan_progress(size_t completed, size_t total)
 bool display_service_is_busy(void)
 {
     return s_render_busy;
+}
+
+bool display_service_is_ready(void)
+{
+    return s_initialized;
 }
 
 void display_service_release_album_resources(void)

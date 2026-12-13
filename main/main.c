@@ -44,6 +44,20 @@ static void startup_gallery_scan_progress(void *context, size_t completed, size_
     display_service_set_startup_scan_progress(completed, total);
 }
 
+// The JD9365 panel talks over MIPI-DSI low-power DCS commands that busy-wait
+// with no timeout. A missing, unseated or faulty panel can therefore hang the
+// calling task forever inside esp_lcd_panel_init(). Keep it out of app_main so
+// a bad screen can never stall storage, WiFi, BT, the web API or OTA.
+static void display_init_task(void *arg)
+{
+    const board_profile_t *profile = (const board_profile_t *)arg;
+    esp_err_t err = display_service_init(profile);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "display init failed, running without screen: %s", esp_err_to_name(err));
+    }
+    vTaskDelete(NULL);
+}
+
 static void deferred_services_task(void *arg)
 {
     (void)arg;
@@ -114,7 +128,19 @@ void app_main(void)
     ESP_ERROR_CHECK(bsp_ephoto_init());
     ESP_ERROR_CHECK(settings_service_init(profile));
     ESP_ERROR_CHECK(boot_image_service_init());
-    ESP_ERROR_CHECK(display_service_init(profile));
+    // Display runs on its own core: whatever happens to the panel, boot continues.
+    // Priority 0 (same as idle) on purpose: the DSI low-power read busy-waits with
+    // no timeout, so a missing panel would otherwise starve IDLE1 and flood the
+    // task watchdog with register dumps every 5 seconds.
+    if (xTaskCreatePinnedToCore(display_init_task,
+                                "display_init",
+                                8192,
+                                (void *)profile,
+                                0,
+                                NULL,
+                                1) != pdPASS) {
+        ESP_LOGE(TAG, "display init task create failed");
+    }
     esp_err_t err = storage_service_init(profile);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "storage init degraded: %s", esp_err_to_name(err));
