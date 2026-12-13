@@ -1,0 +1,15 @@
+--- a/components/esp_hw_support/port/esp32p4/rtc_clk_init.c
++++ b/components/esp_hw_support/port/esp32p4/rtc_clk_init.c
+@@ -83,7 +83,11 @@
+     if (ESP_CHIP_REV_ABOVE(chip_version, 301)) {
+         REG_SET_FIELD(LP_SYSTEM_REG_SYS_CTRL_REG, LP_SYSTEM_REG_LP_FIB_SEL, 0xEF);// lp_fib_sel bit4 set to 0: select dig_fib_reg instead of ana_fib_reg
+         CLEAR_PERI_REG_MASK(PMU_DCM_CTRL_REG, PMU_DCDC_FB_RES_FORCE_PD);
+-        esp_rom_delay_us(10);
++        /* E-Photo: upstream waits 10us here; on our ECO7 (v3.x) board the DCDC
++         * has not reached regulation by then, HP LDO is cut too early and VDD_HP
++         * collapses -> first boot hangs until the ROM MWDT resets it (rst:0x7).
++         * 5ms makes every cold boot succeed on the first try. */
++        esp_rom_delay_us(5000);
+     }
+ #endif
+     pmu_ll_hp_set_regulator_xpd(&PMU, PMU_MODE_HP_ACTIVE, false);
