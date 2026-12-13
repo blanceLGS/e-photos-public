@@ -6,6 +6,8 @@
 #define EPHOTO_ENABLE_OTA 0
 #endif
 
+struct httpd_req;
+
 #if EPHOTO_ENABLE_OTA
 
 #include <ctype.h>
@@ -18,7 +20,9 @@
 #include "esp_check.h"
 #include "esp_crt_bundle.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_ota_ops.h"
@@ -1575,6 +1579,622 @@ static void ota_task(void *arg)
     vTaskDelete(NULL);
 }
 
+#define OTA_LOCAL_UPLOAD_CHUNK     (64 * 1024)
+#define OTA_LOCAL_REBOOT_DELAY_US  (3LL * 1000 * 1000)
+#define OTA_LOCAL_RELEASE_ID       "local-upload"
+
+#ifndef ESP_IMAGE_HEADER_MAGIC
+#define ESP_IMAGE_HEADER_MAGIC 0xE9
+#endif
+
+static void local_ota_reboot_task_fallback(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(OTA_LOCAL_REBOOT_DELAY_US / 1000));
+    esp_restart();
+}
+
+static void local_ota_reboot_timer_callback(void *arg)
+{
+    (void)arg;
+    ESP_LOGW(TAG, "local OTA firmware applied; rebooting now");
+    esp_restart();
+}
+
+static void schedule_local_ota_reboot(void)
+{
+    const esp_timer_create_args_t timer_args = {
+        .callback = local_ota_reboot_timer_callback,
+        .name = "ota_local_reboot",
+    };
+    esp_timer_handle_t timer = NULL;
+    if (esp_timer_create(&timer_args, &timer) == ESP_OK && timer) {
+        if (esp_timer_start_once(timer, OTA_LOCAL_REBOOT_DELAY_US) == ESP_OK) {
+            return;
+        }
+        esp_timer_delete(timer);
+    }
+    ESP_LOGE(TAG, "failed to schedule local OTA reboot timer; falling back to a delayed task");
+    if (xTaskCreatePinnedToCore(local_ota_reboot_task_fallback,
+                                "ota_local_reboot",
+                                4096,
+                                NULL,
+                                OTA_TASK_PRIO,
+                                NULL,
+                                1) != pdPASS) {
+        esp_restart();
+    }
+}
+
+// 兼容旧客户端的整包上传实现：请求不带 X-Ota-Total 时走这里。
+// 新客户端按 64KB 分片上传，见下方 ota_service_handle_firmware_upload。
+static esp_err_t ota_upload_legacy_full_body(struct httpd_req *req)
+{
+    if (!s_initialized || !s_mutex || !req) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    bool busy = s_status.checking || s_status.updating;
+    xSemaphoreGive(s_mutex);
+    if (busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (req->content_len <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t content_len = (size_t)req->content_len;
+
+    const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
+    if (!update_partition) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.last_error = ESP_ERR_NOT_FOUND;
+        status_set_message(&s_status, "未找到可用 OTA 分区");
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (content_len > update_partition->size) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.last_error = ESP_ERR_INVALID_SIZE;
+        status_set_message(&s_status, "固件文件超出 OTA 分区大小");
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    char current_version[EPHOTO_MAX_OTA_VERSION_LEN] = {0};
+    format_version_for_ota(current_version_string(), current_version, sizeof(current_version));
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_status.stage = EPHOTO_OTA_STAGE_DOWNLOADING;
+    s_status.updating = true;
+    s_status.checking = false;
+    s_status.last_error = ESP_OK;
+    s_status.progress_percent = 0;
+    status_set_message(&s_status, "正在接收本地固件");
+    xSemaphoreGive(s_mutex);
+
+    uint8_t *buffer = heap_caps_malloc(OTA_LOCAL_UPLOAD_CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buffer) {
+        buffer = malloc(OTA_LOCAL_UPLOAD_CHUNK);
+    }
+    if (!buffer) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.updating = false;
+        s_status.last_error = ESP_ERR_NO_MEM;
+        status_set_message(&s_status, "分配固件接收缓冲区失败");
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_ota_handle_t ota_handle = 0;
+    esp_err_t err = esp_ota_begin(update_partition, content_len, &ota_handle);
+    if (err != ESP_OK) {
+        free(buffer);
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.updating = false;
+        s_status.last_error = err;
+        status_set_message(&s_status, "无法开始写入 OTA 分区");
+        xSemaphoreGive(s_mutex);
+        return err;
+    }
+
+    size_t total_received = 0;
+    bool image_header_checked = false;
+    while (total_received < content_len) {
+        size_t remaining = content_len - total_received;
+        size_t want = remaining < OTA_LOCAL_UPLOAD_CHUNK ? remaining : OTA_LOCAL_UPLOAD_CHUNK;
+        int recv_len = httpd_req_recv(req, (char *)buffer, (int)want);
+        if (recv_len <= 0) {
+            esp_ota_abort(ota_handle);
+            free(buffer);
+            xSemaphoreTake(s_mutex, portMAX_DELAY);
+            s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+            s_status.updating = false;
+            s_status.last_error = ESP_FAIL;
+            status_set_message(&s_status, "固件传输中断，请重试");
+            xSemaphoreGive(s_mutex);
+            ESP_LOGW(TAG, "local OTA interrupted: recv=%d received=%u/%u bytes",
+                     recv_len,
+                     (unsigned)total_received,
+                     (unsigned)content_len);
+            return ESP_FAIL;
+        }
+        if (!image_header_checked) {
+            if (buffer[0] != ESP_IMAGE_HEADER_MAGIC) {
+                esp_ota_abort(ota_handle);
+                free(buffer);
+                xSemaphoreTake(s_mutex, portMAX_DELAY);
+                s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+                s_status.updating = false;
+                s_status.last_error = ESP_ERR_INVALID_RESPONSE;
+                status_set_message(&s_status, "不是有效的固件文件");
+                xSemaphoreGive(s_mutex);
+                return ESP_ERR_INVALID_RESPONSE;
+            }
+            image_header_checked = true;
+        }
+        err = esp_ota_write(ota_handle, buffer, (size_t)recv_len);
+        if (err != ESP_OK) {
+            esp_ota_abort(ota_handle);
+            free(buffer);
+            xSemaphoreTake(s_mutex, portMAX_DELAY);
+            s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+            s_status.updating = false;
+            s_status.last_error = err;
+            status_set_message(&s_status, "固件写入失败");
+            xSemaphoreGive(s_mutex);
+            return err;
+        }
+        total_received += (size_t)recv_len;
+
+        uint8_t progress = (uint8_t)((total_received * 100U) / content_len);
+        if (progress > 99) {
+            progress = 99;
+        }
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.progress_percent = progress;
+        xSemaphoreGive(s_mutex);
+    }
+    free(buffer);
+
+    err = esp_ota_end(ota_handle);
+    if (err != ESP_OK) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.updating = false;
+        s_status.last_error = err;
+        status_set_message(&s_status, "固件数据不完整或格式无效");
+        xSemaphoreGive(s_mutex);
+        return err;
+    }
+
+    esp_app_desc_t new_desc = {0};
+    err = esp_ota_get_partition_description(update_partition, &new_desc);
+    if (err != ESP_OK) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.updating = false;
+        s_status.last_error = err;
+        status_set_message(&s_status, "无法读取新固件信息");
+        xSemaphoreGive(s_mutex);
+        return err;
+    }
+
+    char installed_version[EPHOTO_MAX_OTA_VERSION_LEN] = {0};
+    format_version_for_ota(new_desc.version, installed_version, sizeof(installed_version));
+
+    // Persist before changing otadata so a power loss after this point still
+    // lets the next image know it must validate itself before being trusted.
+    save_pending_update(current_version, installed_version, OTA_LOCAL_RELEASE_ID);
+
+    err = esp_ota_set_boot_partition(update_partition);
+    if (err != ESP_OK) {
+        nvs_handle_t handle = 0;
+        if (nvs_open(OTA_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
+            clear_pending_update(handle);
+            nvs_close(handle);
+        }
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.updating = false;
+        s_status.last_error = err;
+        status_set_message(&s_status, "无法设置新固件为启动分区");
+        xSemaphoreGive(s_mutex);
+        return err;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_status.stage = EPHOTO_OTA_STAGE_RESTARTING;
+    s_status.updating = false;
+    s_status.reboot_required = true;
+    s_status.last_update_ms = wall_clock_ms();
+    s_status.progress_percent = 100;
+    s_status.last_error = ESP_OK;
+    snprintf(s_status.message,
+             sizeof(s_status.message),
+             "固件已更新到 %.*s，设备即将重启",
+             EPHOTO_MAX_OTA_VERSION_LEN - 1,
+             installed_version);
+    xSemaphoreGive(s_mutex);
+
+    ESP_LOGI(TAG,
+             "local OTA: %s -> %s (%u bytes), reboot scheduled",
+             current_version,
+             installed_version,
+             (unsigned)content_len);
+    schedule_local_ota_reboot();
+    return ESP_OK;
+}
+
+// ---------------------------------------------------------------------------
+// 本地 OTA 分片上传
+//
+// 小程序按固定大小逐片 POST /api/v1/ota/upload，携带：
+//   X-Ota-Total:  固件总字节数
+//   X-Ota-Offset: 本片起始偏移
+// 每片写入成功后才发下一片，因此客户端可以拿到真实进度；中途断网后设备
+// 保持 esp_ota_handle，客户端可从已接收偏移续传（或从 0 重新开始）。
+// ---------------------------------------------------------------------------
+
+#define LOCAL_UPLOAD_IDLE_ABORT_MS (60 * 1000)
+
+typedef struct {
+    bool active;
+    esp_ota_handle_t handle;
+    const esp_partition_t *partition;
+    size_t total;
+    size_t received;
+    int64_t last_activity_ms;
+} local_upload_state_t;
+
+static local_upload_state_t s_local_upload;
+
+static void local_upload_abort(bool report_error, const char *message)
+{
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    bool was_active = s_local_upload.active;
+    esp_ota_handle_t handle = s_local_upload.handle;
+    s_local_upload.active = false;
+    s_local_upload.handle = 0;
+    s_local_upload.received = 0;
+    s_local_upload.total = 0;
+    if (was_active) {
+        s_status.updating = false;
+        s_status.progress_percent = 0;
+        if (report_error) {
+            s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+            s_status.last_error = ESP_FAIL;
+            status_set_message(&s_status, message ? message : "本地固件上传已中止");
+        } else {
+            s_status.stage = EPHOTO_OTA_STAGE_IDLE;
+            status_set_message(&s_status, "已取消本地固件上传");
+        }
+    }
+    xSemaphoreGive(s_mutex);
+
+    if (handle) {
+        (void)esp_ota_abort(handle);
+    }
+}
+
+static esp_err_t local_upload_begin(size_t total)
+{
+    if (total == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    // 云端检查/更新进行中时不允许开启本地分片写入，避免两条流程争用 OTA 分区
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    bool busy = s_status.checking || s_status.updating;
+    xSemaphoreGive(s_mutex);
+    if (busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    const esp_partition_t *partition = esp_ota_get_next_update_partition(NULL);
+    if (!partition) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.updating = false;
+        s_status.last_error = ESP_ERR_NOT_FOUND;
+        status_set_message(&s_status, "未找到可用 OTA 分区");
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (total > partition->size) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.updating = false;
+        s_status.last_error = ESP_ERR_INVALID_SIZE;
+        status_set_message(&s_status, "固件文件超出 OTA 分区大小");
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    esp_ota_handle_t handle = 0;
+    esp_err_t err = esp_ota_begin(partition, total, &handle);
+    if (err != ESP_OK) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.updating = false;
+        s_status.last_error = err;
+        status_set_message(&s_status, "无法开始写入 OTA 分区");
+        xSemaphoreGive(s_mutex);
+        return err;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_local_upload.active = true;
+    s_local_upload.handle = handle;
+    s_local_upload.partition = partition;
+    s_local_upload.total = total;
+    s_local_upload.received = 0;
+    s_local_upload.last_activity_ms = wall_clock_ms();
+    s_status.stage = EPHOTO_OTA_STAGE_DOWNLOADING;
+    s_status.updating = true;
+    s_status.checking = false;
+    s_status.last_error = ESP_OK;
+    s_status.progress_percent = 0;
+    status_set_message(&s_status, "正在接收本地固件");
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+static esp_err_t local_upload_append(const uint8_t *data, size_t len)
+{
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    bool active = s_local_upload.active;
+    esp_ota_handle_t handle = s_local_upload.handle;
+    size_t received = s_local_upload.received;
+    size_t total = s_local_upload.total;
+    xSemaphoreGive(s_mutex);
+
+    if (!active || !handle) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (len == 0 || received + len > total) {
+        local_upload_abort(true, "固件分片长度异常");
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    esp_err_t err = esp_ota_write(handle, data, len);
+    if (err != ESP_OK) {
+        local_upload_abort(true, "固件写入失败");
+        return err;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_local_upload.received += len;
+    s_local_upload.last_activity_ms = wall_clock_ms();
+    size_t done = s_local_upload.received;
+    uint8_t progress = (uint8_t)((done * 100U) / total);
+    if (progress > 99) {
+        progress = 99;
+    }
+    s_status.progress_percent = progress;
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+static esp_err_t local_upload_finish(void)
+{
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    esp_ota_handle_t handle = s_local_upload.handle;
+    const esp_partition_t *partition = s_local_upload.partition;
+    s_local_upload.active = false;
+    s_local_upload.handle = 0;
+    s_local_upload.received = 0;
+    xSemaphoreGive(s_mutex);
+
+    if (!handle || !partition) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = esp_ota_end(handle);
+    if (err != ESP_OK) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.updating = false;
+        s_status.last_error = err;
+        status_set_message(&s_status, "固件数据不完整或格式无效");
+        xSemaphoreGive(s_mutex);
+        return err;
+    }
+
+    esp_app_desc_t new_desc = {0};
+    err = esp_ota_get_partition_description(partition, &new_desc);
+    if (err != ESP_OK) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.updating = false;
+        s_status.last_error = err;
+        status_set_message(&s_status, "无法读取新固件信息");
+        xSemaphoreGive(s_mutex);
+        return err;
+    }
+
+    char current_version[EPHOTO_MAX_OTA_VERSION_LEN] = {0};
+    format_version_for_ota(current_version_string(), current_version, sizeof(current_version));
+    char installed_version[EPHOTO_MAX_OTA_VERSION_LEN] = {0};
+    format_version_for_ota(new_desc.version, installed_version, sizeof(installed_version));
+
+    // 先落盘 pending 再切分区：之后若掉电，下次启动仍会走确认/回滚链路。
+    save_pending_update(current_version, installed_version, OTA_LOCAL_RELEASE_ID);
+
+    err = esp_ota_set_boot_partition(partition);
+    if (err != ESP_OK) {
+        nvs_handle_t nvs = 0;
+        if (nvs_open(OTA_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
+            clear_pending_update(nvs);
+            nvs_close(nvs);
+        }
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status.stage = EPHOTO_OTA_STAGE_ERROR;
+        s_status.updating = false;
+        s_status.last_error = err;
+        status_set_message(&s_status, "无法设置新固件为启动分区");
+        xSemaphoreGive(s_mutex);
+        return err;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_status.stage = EPHOTO_OTA_STAGE_RESTARTING;
+    s_status.updating = false;
+    s_status.reboot_required = true;
+    s_status.last_update_ms = wall_clock_ms();
+    s_status.progress_percent = 100;
+    s_status.last_error = ESP_OK;
+    snprintf(s_status.message,
+             sizeof(s_status.message),
+             "固件已更新到 %.*s，设备即将重启",
+             EPHOTO_MAX_OTA_VERSION_LEN - 1,
+             installed_version);
+    xSemaphoreGive(s_mutex);
+
+    ESP_LOGI(TAG, "local OTA: %s -> %s, reboot scheduled", current_version, installed_version);
+    schedule_local_ota_reboot();
+    return ESP_OK;
+}
+
+esp_err_t ota_service_handle_firmware_upload(struct httpd_req *req,
+                                             size_t *out_received,
+                                             size_t *out_total,
+                                             bool *out_finished)
+{
+    if (out_received) {
+        *out_received = 0;
+    }
+    if (out_total) {
+        *out_total = 0;
+    }
+    if (out_finished) {
+        *out_finished = false;
+    }
+
+    if (!s_initialized || !s_mutex || !req) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (req->content_len <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char total_str[16] = {0};
+    char offset_str[16] = {0};
+    bool chunked = httpd_req_get_hdr_value_str(req, "X-Ota-Total", total_str, sizeof(total_str)) == ESP_OK;
+    if (!chunked) {
+        // 旧客户端整包上传
+        return ota_upload_legacy_full_body(req);
+    }
+    if (httpd_req_get_hdr_value_str(req, "X-Ota-Offset", offset_str, sizeof(offset_str)) != ESP_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t total = (size_t)strtoul(total_str, NULL, 10);
+    size_t offset = (size_t)strtoul(offset_str, NULL, 10);
+    size_t chunk_len = (size_t)req->content_len;
+    if (total == 0 || offset + chunk_len > total) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    // 客户端中途放弃后，超过空闲阈值自动放弃本次写入，回到旧固件
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    bool timed_out = s_local_upload.active &&
+                     (wall_clock_ms() - s_local_upload.last_activity_ms) > LOCAL_UPLOAD_IDLE_ABORT_MS;
+    xSemaphoreGive(s_mutex);
+    if (timed_out) {
+        ESP_LOGW(TAG, "local OTA upload idle timeout, aborting");
+        local_upload_abort(false, NULL);
+    }
+
+    if (offset == 0) {
+        if (s_local_upload.active) {
+            local_upload_abort(false, NULL);
+        }
+        esp_err_t err = local_upload_begin(total);
+        if (err != ESP_OK) {
+            return err;
+        }
+    } else {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        bool active = s_local_upload.active;
+        size_t received = s_local_upload.received;
+        xSemaphoreGive(s_mutex);
+        if (!active) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (received != offset) {
+            ESP_LOGW(TAG, "local OTA offset mismatch: got=%u expected=%u",
+                     (unsigned)offset,
+                     (unsigned)received);
+            local_upload_abort(false, NULL);
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+
+    uint8_t *buffer = heap_caps_malloc(OTA_LOCAL_UPLOAD_CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buffer) {
+        buffer = malloc(OTA_LOCAL_UPLOAD_CHUNK);
+    }
+    if (!buffer) {
+        local_upload_abort(true, "分配固件接收缓冲区失败");
+        return ESP_ERR_NO_MEM;
+    }
+
+    size_t got = 0;
+    while (got < chunk_len) {
+        size_t want = chunk_len - got;
+        if (want > OTA_LOCAL_UPLOAD_CHUNK) {
+            want = OTA_LOCAL_UPLOAD_CHUNK;
+        }
+        int recv_len = httpd_req_recv(req, (char *)buffer, (int)want);
+        if (recv_len <= 0) {
+            free(buffer);
+            local_upload_abort(true, "固件传输中断，请重试");
+            ESP_LOGW(TAG, "local OTA interrupted: recv=%d received=%u/%u",
+                     recv_len,
+                     (unsigned)(offset + got),
+                     (unsigned)total);
+            return ESP_FAIL;
+        }
+        if (offset == 0 && got == 0 && buffer[0] != ESP_IMAGE_HEADER_MAGIC) {
+            free(buffer);
+            local_upload_abort(true, "不是有效的固件文件");
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        esp_err_t err = local_upload_append(buffer, (size_t)recv_len);
+        if (err != ESP_OK) {
+            free(buffer);
+            return err;
+        }
+        got += (size_t)recv_len;
+    }
+    free(buffer);
+
+    size_t received = offset + chunk_len;
+    if (out_received) {
+        *out_received = received;
+    }
+    if (out_total) {
+        *out_total = total;
+    }
+
+    if (received >= total) {
+        esp_err_t err = local_upload_finish();
+        if (err != ESP_OK) {
+            return err;
+        }
+        if (out_finished) {
+            *out_finished = true;
+        }
+    }
+    return ESP_OK;
+}
+
 esp_err_t ota_service_init(void)
 {
     if (s_initialized) {
@@ -1850,6 +2470,24 @@ esp_err_t ota_service_request_update(bool manual_trigger,
     (void)manual_trigger;
     (void)settings;
     (void)sta_connected;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t ota_service_handle_firmware_upload(struct httpd_req *req,
+                                             size_t *out_received,
+                                             size_t *out_total,
+                                             bool *out_finished)
+{
+    (void)req;
+    if (out_received) {
+        *out_received = 0;
+    }
+    if (out_total) {
+        *out_total = 0;
+    }
+    if (out_finished) {
+        *out_finished = false;
+    }
     return ESP_ERR_NOT_SUPPORTED;
 }
 

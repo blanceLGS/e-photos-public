@@ -367,6 +367,7 @@ static esp_err_t handle_set_boot_image_from_photo(httpd_req_t *req);
 static esp_err_t handle_set_custom_boot_image(httpd_req_t *req);
 static esp_err_t handle_restore_default_boot_image(httpd_req_t *req);
 static esp_err_t handle_factory_reset(httpd_req_t *req);
+static esp_err_t handle_ota_upload(httpd_req_t *req);
 
 static esp_err_t send_json_response(httpd_req_t *req, cJSON *json)
 {
@@ -2746,6 +2747,47 @@ static esp_err_t handle_ota_update(httpd_req_t *req)
     return send_result(req, true, "已开始下载并安装更新", 0);
 }
 
+static esp_err_t handle_ota_upload(httpd_req_t *req)
+{
+    if (interaction_locked_now()) {
+        return send_result(req, false, "启动缓存处理中，暂不允许更新固件", -26);
+    }
+    size_t received = 0;
+    size_t total = 0;
+    bool finished = false;
+    esp_err_t err = ota_service_handle_firmware_upload(req, &received, &total, &finished);
+    if (err == ESP_OK) {
+        cJSON *json = cJSON_CreateObject();
+        cJSON_AddBoolToObject(json, "ok", true);
+        cJSON_AddNumberToObject(json, "received", (double)received);
+        cJSON_AddNumberToObject(json, "total", (double)total);
+        cJSON_AddBoolToObject(json, "finished", finished);
+        cJSON_AddStringToObject(json,
+                                "message",
+                                finished ? "新固件已写入，设备即将重启，请勿断开电源" : "固件分片已接收");
+        return send_json_response(req, json);
+    }
+    if (err == ESP_ERR_NOT_SUPPORTED) {
+        return send_result(req, false, "当前固件未启用 OTA 功能，无法本地升级", err);
+    }
+    if (err == ESP_ERR_INVALID_STATE) {
+        return send_result(req, false, "上传已中止或偏移不连续，请从 0 重新开始上传", err);
+    }
+    if (err == ESP_ERR_INVALID_ARG) {
+        return send_result(req, false, "未接收到固件数据", -2);
+    }
+    if (err == ESP_ERR_INVALID_RESPONSE) {
+        return send_result(req, false, "不是有效的固件文件，请上传设备对应的 .bin 固件", err);
+    }
+    if (err == ESP_ERR_NOT_FOUND) {
+        return send_result(req, false, "未找到可用 OTA 分区", err);
+    }
+    if (err == ESP_ERR_INVALID_SIZE) {
+        return send_result(req, false, "固件分片大小或总大小不正确", err);
+    }
+    return send_result(req, false, "固件写入失败，设备仍运行原固件", err);
+}
+
 static esp_err_t handle_wifi_saved(httpd_req_t *req)
 {
     ephoto_wifi_profile_t items[EPHOTO_MAX_WIFI_PROFILES];
@@ -3010,6 +3052,7 @@ esp_err_t web_api_start(web_state_snapshot_fn_t snapshot_fn, input_command_handl
         {.uri = "/api/v1/settings", .method = HTTP_PUT, .handler = handle_update_settings},
         {.uri = "/api/v1/ota/check", .method = HTTP_POST, .handler = handle_ota_check},
         {.uri = "/api/v1/ota/update", .method = HTTP_POST, .handler = handle_ota_update},
+        {.uri = "/api/v1/ota/upload", .method = HTTP_POST, .handler = handle_ota_upload},
         {.uri = "/api/v1/web/mode", .method = HTTP_PUT, .handler = handle_web_mode},
         {.uri = "/api/v1/wifi/saved", .method = HTTP_GET, .handler = handle_wifi_saved},
         {.uri = "/api/v1/wifi/connect", .method = HTTP_POST, .handler = handle_wifi_connect},
